@@ -32,6 +32,9 @@ By default (`USE_ZACAS=0`), `cas_i32`, `cas_u32`, `cas_u64`, and `cas_f32` expan
 
 Compiling with `-DUSE_ZACAS=1` emits ratified RISC-V `Zacas` single-instruction compare-and-swap (`amocas.w.aqrl` / `amocas.d.aqrl`, `opcode=0x2f, funct5=0x05, aq=1, rl=1`), which executes remotely in a single round-trip directly at the CHI HN-F (Home Node) or HCC L2 controller—benefiting both Chase-Lev steals and Ligra graph vertex updates (`write_min_i32`, `atomic_add_f32`, `cas_i32`).
 
-## 3. Chiplet-Aware Hierarchical Stealing (`-c <chiplets> -p <local_pct>`)
+## 3. Chiplet-Aware Hierarchical & Adaptive-Backoff Stealing (`-c <chiplets> -p <policy>`)
 
-On multi-chiplet UCIe packages (e.g., 4 chiplets with 20-cycle die-to-die bridge latency), uniform random stealing sends 75% of steal probes across UCIe links. Passing `-c 4` (with optional `-p 85`, default 85%) directs idle workers to probe intra-chiplet peers first and only probe remote chiplets with probability `1 - local_pct/100`, cutting cross-chiplet steal traffic while preserving global load balance.
+On multi-chiplet UCIe packages (e.g., 4 chiplets with 20-cycle die-to-die bridge latency), uniform random stealing (`-c 1`) sends 75% of steal probes across UCIe links. The runtime supports two chiplet-aware policies on contiguous per-chiplet worker IDs (`chiplet_id = tid / (nthreads / num_chiplets)`):
+
+- **Static Chiplet-Local (`-c 4 -p 85`)**: Positive values `p ∈ [0, 100]` probe intra-chiplet peers with probability `p%` and remote chiplets with `(100 - p)%`, slashing cross-chiplet steal crossings by >4×.
+- **Adaptive Backoff Chiplet Stealing (`-c 4 -p -K`, e.g., `-c 4 -p -2`)**: Negative values `-K` probe intra-chiplet peers first for high locality; after `K` consecutive local steal failures (`local_fails >= K`, indicating an empty local chiplet such as during single-root ramp-up), the worker immediately probes a remote chiplet and resets `local_fails = 0` on remote probe or successful steal.

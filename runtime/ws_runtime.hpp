@@ -425,6 +425,7 @@ struct alignas(64) StealMailbox {
 
 struct alignas(64) ThreadRng {
     uint32_t state = 0x1234567u;
+    int local_fails = 0;
     inline uint32_t next_u32() {
         uint32_t x = state;
         x ^= x << 13;
@@ -440,14 +441,25 @@ struct alignas(64) ThreadRng {
             (nthreads % num_chiplets) == 0) {
             int per_chip = nthreads / num_chiplets;
             int my_chip = my_tid / per_chip;
-            int roll = static_cast<int>((x >> 16) % 100u);
-            if (roll < local_pct) {
+            bool try_local = false;
+            if (local_pct < 0) {
+                // Adaptive backoff chiplet stealing: probe local chiplet up to
+                // K = -local_pct consecutive failures, then probe a remote chiplet
+                // to guarantee rapid single-root ramp-up across all chiplets!
+                int k_thresh = -local_pct;
+                try_local = (local_fails < k_thresh);
+            } else {
+                int roll = static_cast<int>((x >> 16) % 100u);
+                try_local = (roll < local_pct);
+            }
+            if (try_local) {
                 int local_idx = static_cast<int>(x % static_cast<uint32_t>(per_chip - 1));
                 int my_off = my_tid - my_chip * per_chip;
                 if (local_idx >= my_off) local_idx++;
                 return my_chip * per_chip + local_idx;
             } else {
                 // Probe a remote chiplet to preserve global load balance
+                local_fails = 0;
                 int rem_count = nthreads - per_chip;
                 int ridx = static_cast<int>(x % static_cast<uint32_t>(rem_count));
                 int base = my_chip * per_chip;
@@ -672,11 +684,14 @@ inline void try_steal_and_execute(int tid) {
     }
 
     if (t) {
+        g_rt.rngs[tid].local_fails = 0;
         // Cache was just invalidated before reading mailbox; execute stolen task
         t->execute();
         // Flush stolen task's writes before decrementing parent's rc
         hcc_cache_flush();
         if (t->parent) amo_add_w(&t->parent->rc, -1);
+    } else {
+        g_rt.rngs[tid].local_fails++;
     }
 #endif
 #endif
