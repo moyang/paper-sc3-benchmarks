@@ -21,9 +21,9 @@ paper-sc3-benchmarks/
 └── bin/                            # Generated static RV64GC ELF binaries (gitignored)
 ```
 
-## Supported Runtime Modes (`WS_MODE 0..6`)
+## Supported Runtime Modes (`WS_MODE 0..7`)
 
-`Makefile` builds **21 static RV64GC binaries** (7 `ai_*`, 7 `cilk5_*`, 7 `ligra_*`):
+`Makefile` builds **22 static RV64GC binaries** (8 `ai_*`, 7 `cilk5_*`, 7 `ligra_*`):
 
 | Binary Suffix | `WS_MODE` | `USE_ZACAS` | Target Architecture / Baseline |
 | :--- | :---: | :---: | :--- |
@@ -34,7 +34,8 @@ paper-sc3-benchmarks/
 | `ai_vdts` | `5` | `1` | Hardware-coherent **CHI / MESI + `vDTS`** (isolates vDTS transport from software coherence) |
 | `*_hcc` | `1` | `0` | Software-coherent locked HCC deque (no DTS) |
 | `*_dts` / `*_dts_zacas` | `2` | `0 / 1` | ISCA 2020 whole-cache HCC (`hcc.{inval,flush}.all`) + **`vDTS`** |
-| `ai_edts` | `6` | `1` | **Sluice**: Epoch-scoped selective HCC (`hcc.{inval,flush}.epoch` + 4-entry PMP persistent bounds) + **`vDTS`** + escaped-edge `DagNode` |
+| `ai_edts_zacas` | `6` | `1` | **Sluice v1**: 4-slot Epoch-0/1 selective HCC (`hcc.{inval,flush}.epoch`) + **`vDTS`** + escaped-edge `DagNode` |
+| `ai_sluice2_zacas` | `7` | `1` | **Sluice v2**: 8-slot Multi-Class Epoch HCC (Ep0 RO, Ep1 Core-Private `PrivateWorkerArena`, Ep2 Shared) + `hcc_phase_sync()` dynamic Epoch-0 promotion + **`vDTS`** |
 
 ## Building RV64GC Static Binaries
 
