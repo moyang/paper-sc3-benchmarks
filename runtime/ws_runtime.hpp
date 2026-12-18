@@ -8,6 +8,10 @@
 //   WS_MODE == 3 : Pure Serial Baseline (single thread, zero WS overhead)
 //   WS_MODE == 4 : Hardware-Coherent Lock-Free Chase-Lev Deque (2027 SOTA
 //                  MESI/CHI baseline; pair with -DUSE_ZACAS=1 for remote CAS)
+//   WS_MODE == 5 : Hardware-Coherent MESI/CHI + vDTS
+//   WS_MODE == 6 : Sluice v1 Epoch-Scoped Selective HCC + vDTS (4-slot Ep0/Ep1)
+//   WS_MODE == 7 : Sluice v2 Multi-Class Epoch HCC + vDTS (8-slot Ep0 RO /
+//                  Ep1 Core-Private RW / Ep2-14 Shared Task + Phase Promotion)
 // ============================================================================
 
 #pragma once
@@ -17,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <pthread.h>
+#include <sys/mman.h>
 #include <type_traits>
 
 #ifndef WS_MODE
@@ -38,8 +43,8 @@ static inline void hcc_cache_invalidate() {
 #if WS_MODE == 1 || WS_MODE == 2
     // hcc.inval.all sp: FUNCT12=0x010, rs1=x2(sp), funct3=2, rd=0, opcode=0x0f
     asm volatile(".word 0x0101200f" ::: "memory");
-#elif WS_MODE == 6
-    // Sluice hcc.inval.epoch sp: FUNCT12=0x012 (preserves persistent epoch-0 lines)
+#elif WS_MODE == 6 || WS_MODE == 7
+    // Sluice hcc.inval.epoch sp: FUNCT12=0x012 (preserves Ep0 [v1] or Ep0+Ep1 [v2])
     asm volatile(".word 0x0121200f" ::: "memory");
 #endif
 }
@@ -48,26 +53,26 @@ static inline void hcc_cache_flush() {
 #if WS_MODE == 1 || WS_MODE == 2
     // hcc.flush.all sp: FUNCT12=0x011, rs1=x2(sp), funct3=2, rd=0, opcode=0x0f
     asm volatile(".word 0x0111200f" ::: "memory");
-#elif WS_MODE == 6
-    // Sluice hcc.flush.epoch sp: FUNCT12=0x013 (flushes only matching mutable epochs)
+#elif WS_MODE == 6 || WS_MODE == 7
+    // Sluice hcc.flush.epoch sp: FUNCT12=0x013 (flushes only matching shared epochs)
     asm volatile(".word 0x0131200f" ::: "memory");
 #endif
 }
 
 static inline void hcc_cache_invalidate_all() {
-#if WS_MODE == 1 || WS_MODE == 2 || WS_MODE == 6
+#if WS_MODE == 1 || WS_MODE == 2 || WS_MODE == 6 || WS_MODE == 7
     asm volatile(".word 0x0101200f" ::: "memory");
 #endif
 }
 
 static inline void hcc_cache_flush_all() {
-#if WS_MODE == 1 || WS_MODE == 2 || WS_MODE == 6
+#if WS_MODE == 1 || WS_MODE == 2 || WS_MODE == 6 || WS_MODE == 7
     asm volatile(".word 0x0111200f" ::: "memory");
 #endif
 }
 
 static inline void hcc_set_epoch(uint8_t active_epoch, uint16_t mask = 0xFFFEu) {
-#if WS_MODE == 6
+#if WS_MODE == 6 || WS_MODE == 7
     asm volatile("fence rw, rw" ::: "memory");
     uint64_t val = (static_cast<uint64_t>(mask) << 16) |
                    static_cast<uint64_t>(active_epoch & 0xFu);
@@ -77,22 +82,29 @@ static inline void hcc_set_epoch(uint8_t active_epoch, uint16_t mask = 0xFFFEu) 
 #endif
 }
 
-static inline void hcc_program_persist_slot(unsigned slot, uint64_t base, uint64_t limit) {
-#if WS_MODE == 6
-    // Inward 64 B cache-line rounding prevents boundary false sharing of adjacent mutable words
+static inline void hcc_program_region_slot(unsigned slot, uint64_t base,
+                                           uint64_t limit, uint8_t target_epoch,
+                                           bool allow_write) {
+#if WS_MODE == 6 || WS_MODE == 7
+    // Inward 64 B cache-line rounding prevents boundary false sharing of adjacent words
     uint64_t b_aligned = (base + 63ULL) & ~0x3FULL;
     uint64_t l_aligned = limit & ~0x3FULL;
     if (b_aligned >= l_aligned) {
         b_aligned = 0;
         l_aligned = 0;
     }
-    uint64_t bval = b_aligned | (slot & 0x3ULL);
-    uint64_t lval = l_aligned | (slot & 0x3ULL);
+    uint64_t aw = (target_epoch == 0) ? 0ULL : (allow_write ? 1ULL : 0ULL);
+    uint64_t bval = b_aligned | (aw << 3) | (slot & 0x7ULL);
+    uint64_t lval = l_aligned | ((static_cast<uint64_t>(target_epoch) & 0x7ULL) << 3) | (slot & 0x7ULL);
     asm volatile("csrw 0x806, %0" :: "r"(bval) : "memory");
     asm volatile("csrw 0x807, %0" :: "r"(lval) : "memory");
 #else
-    (void)slot; (void)base; (void)limit;
+    (void)slot; (void)base; (void)limit; (void)target_epoch; (void)allow_write;
 #endif
+}
+
+static inline void hcc_program_persist_slot(unsigned slot, uint64_t base, uint64_t limit) {
+    hcc_program_region_slot(slot, base, limit, 0, false);
 }
 
 static inline void hw_fence() {
@@ -268,6 +280,7 @@ static inline void hcc_cache_flush() {}
 static inline void hcc_cache_invalidate_all() {}
 static inline void hcc_cache_flush_all() {}
 static inline void hcc_set_epoch(uint8_t, uint16_t = 0xFFFEu) {}
+static inline void hcc_program_region_slot(unsigned, uint64_t, uint64_t, uint8_t, bool) {}
 static inline void hcc_program_persist_slot(unsigned, uint64_t, uint64_t) {}
 static inline void hw_fence() { __sync_synchronize(); }
 static inline int32_t amo_add_w(volatile int32_t *ptr, int32_t val) {
@@ -527,7 +540,7 @@ struct alignas(64) ThreadRng {
 };
 
 // ----------------------------------------------------------------------------
-// Global Runtime State
+// Global Runtime State & Per-Worker First-Touch Private Arena (Epoch 1)
 // ----------------------------------------------------------------------------
 
 struct PersistRegionDesc {
@@ -536,21 +549,30 @@ struct PersistRegionDesc {
     bool valid = false;
 };
 
+struct alignas(4096) PrivateWorkerArena {
+    TaskDeque deque;
+    ThreadRng rng;
+    // 4 KB non-escaping per-worker scratchpad (Epoch 1 Core-Private RW in Sluice v2)
+    alignas(64) uint32_t scratch[1024];
+};
+
 struct RuntimeState {
     int num_threads = 1;
     int num_chiplets = 1;
     int local_steal_pct = 85;
     int wews_backoff = 0; // 0=off, >0=WEWS exponential backoff base cycles (e.g. 8)
     uint32_t rng_seed = 0; // Optional PRNG seed salt for multi-seed variance trials
-    PersistRegionDesc persist_regions[4];
+    PersistRegionDesc persist_regions[6];
     alignas(64) volatile int32_t start_barrier_count = 0;
     alignas(64) volatile int32_t start_go = 0;
-    alignas(64) volatile int32_t done_flag = 0;
+    // Packed control word: bit 0 = done_flag, bits [31:1] = phase_gen (zero extra AMOs!)
+    alignas(64) volatile int32_t ctrl_flags = 0;
+    alignas(64) volatile int32_t phase_ack_count = 0;
     alignas(64) volatile int32_t end_barrier_count = 0;
 
-    TaskDeque deques[MAX_THREADS];
+    // Pointer array to first-touch mmap PrivateWorkerArena per core (Epoch 0 RO after init)
+    alignas(64) PrivateWorkerArena *priv[MAX_THREADS] = {};
     StealMailbox mailboxes[MAX_THREADS];
-    ThreadRng rngs[MAX_THREADS];
     pthread_t workers[MAX_THREADS];
     int worker_ids[MAX_THREADS];
 };
@@ -566,30 +588,6 @@ static inline int32_t read_shared_flag(volatile int32_t *ptr) {
 inline RuntimeState g_rt;
 inline thread_local int tls_tid = 0;
 
-inline void register_persist_region(unsigned slot, const void *ptr, size_t bytes) {
-    if (slot >= 4 || ptr == nullptr || bytes == 0) return;
-    uint64_t b = reinterpret_cast<uint64_t>(ptr);
-    g_rt.persist_regions[slot].base = b;
-    g_rt.persist_regions[slot].limit = b + static_cast<uint64_t>(bytes);
-    g_rt.persist_regions[slot].valid = true;
-}
-
-inline void clear_persist_regions() {
-    for (int i = 0; i < 4; ++i) g_rt.persist_regions[i] = {};
-}
-
-inline void apply_persist_regions_to_core() {
-    for (unsigned s = 0; s < 4; ++s) {
-        if (g_rt.persist_regions[s].valid) {
-            hcc_program_persist_slot(s, g_rt.persist_regions[s].base,
-                                     g_rt.persist_regions[s].limit);
-        } else {
-            hcc_program_persist_slot(s, 0, 0);
-        }
-    }
-    hcc_set_epoch(1, 0xFFFEu);
-}
-
 static inline int current_tid() {
 #if defined(__riscv)
     return static_cast<int>(uli_core_id());
@@ -598,11 +596,118 @@ static inline int current_tid() {
 #endif
 }
 
+static inline TaskDeque &deque_of(int tid) { return g_rt.priv[tid]->deque; }
+static inline ThreadRng &rng_of(int tid) { return g_rt.priv[tid]->rng; }
+static inline uint32_t *worker_scratch() { return g_rt.priv[current_tid()]->scratch; }
+
+inline PrivateWorkerArena *alloc_private_worker_arena(int my_id) {
+    // Allocate page-aligned anonymous memory and first-touch on this core so
+    // OS/gem5 NUMA first-touch maps it into this chiplet's local L2/HBM4E pool.
+    size_t sz = (sizeof(PrivateWorkerArena) + 4095ULL) & ~4095ULL;
+    void *mem = mmap(nullptr, sz, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED || mem == nullptr) {
+        fprintf(stderr, "[ws_runtime] mmap PrivateWorkerArena(%d) failed\n", my_id);
+        std::exit(1);
+    }
+    auto *arena = static_cast<PrivateWorkerArena *>(mem);
+    // First-touch every 4 KB page on the owning core
+    volatile uint8_t *p = reinterpret_cast<volatile uint8_t *>(arena);
+    for (size_t off = 0; off < sz; off += 4096) {
+        p[off] = 0;
+    }
+    arena->deque.lock_word = 0;
+    arena->deque.head = 0;
+    arena->deque.tail = 0;
+    arena->rng.state = (0x9E3779B9u ^ (g_rt.rng_seed * 0x85EBCA6Bu)) ^
+                       static_cast<uint32_t>((my_id + 1) * 2654435761u);
+    arena->rng.local_fails = 0;
+    arena->rng.consec_fails = 0;
+    return arena;
+}
+
+inline void register_persist_region(unsigned slot, const void *ptr, size_t bytes) {
+    if (slot >= 6 || ptr == nullptr || bytes == 0) return;
+    uint64_t b = reinterpret_cast<uint64_t>(ptr);
+    g_rt.persist_regions[slot].base = b;
+    g_rt.persist_regions[slot].limit = b + static_cast<uint64_t>(bytes);
+    g_rt.persist_regions[slot].valid = true;
+}
+
+inline void clear_persist_regions() {
+    for (int i = 0; i < 6; ++i) g_rt.persist_regions[i] = {};
+}
+
+inline void apply_persist_regions_to_core(int my_id) {
+#if WS_MODE == 6
+    (void)my_id;
+    // Sluice v1: 4-slot Epoch-0 Shared-RO, Epoch-1 mutable (mask=0xFFFE)
+    for (unsigned s = 0; s < 4; ++s) {
+        if (g_rt.persist_regions[s].valid) {
+            hcc_program_persist_slot(s, g_rt.persist_regions[s].base,
+                                     g_rt.persist_regions[s].limit);
+        } else {
+            hcc_program_persist_slot(s, 0, 0);
+        }
+    }
+    for (unsigned s = 4; s < 8; ++s) {
+        hcc_program_persist_slot(s, 0, 0);
+    }
+    hcc_set_epoch(1, 0xFFFEu);
+#elif WS_MODE == 7
+    // Sluice v2: Slots 0..5 = Epoch-0 Shared-RO serving tables,
+    //            Slot 6     = Epoch-0 RO pointer table (g_rt.priv),
+    //            Slot 7     = Epoch-1 Core-Private RW (PrivateWorkerArena),
+    //            Active     = Epoch 2 (shared tasks), CMO mask = 0xFFFC
+    for (unsigned s = 0; s < 6; ++s) {
+        if (g_rt.persist_regions[s].valid) {
+            hcc_program_region_slot(s, g_rt.persist_regions[s].base,
+                                    g_rt.persist_regions[s].limit, 0, false);
+        } else {
+            hcc_program_region_slot(s, 0, 0, 0, false);
+        }
+    }
+    hcc_program_region_slot(6, reinterpret_cast<uint64_t>(g_rt.priv),
+                            reinterpret_cast<uint64_t>(g_rt.priv) + sizeof(g_rt.priv),
+                            0, false);
+    if (g_rt.priv[my_id] != nullptr) {
+        uint64_t pbase = reinterpret_cast<uint64_t>(g_rt.priv[my_id]);
+        hcc_program_region_slot(7, pbase, pbase + sizeof(PrivateWorkerArena), 1, true);
+    } else {
+        hcc_program_region_slot(7, 0, 0, 0, false);
+    }
+    hcc_set_epoch(2, 0xFFFCu);
+#else
+    (void)my_id;
+#endif
+}
+
+// Synchronous Table-Rebuild / Dynamic Multi-Phase Epoch Promotion Barrier
+// (Called from main thread between phases after registering new Epoch-0 regions)
+inline void hcc_phase_sync() {
+#if WS_MODE == 7
+    int my_id = current_tid();
+    hcc_cache_flush_all();
+    hw_fence();
+    if (g_rt.num_threads > 1) {
+        amo_swap_w(&g_rt.phase_ack_count, 0);
+        int32_t cur = read_shared_flag(&g_rt.ctrl_flags);
+        int32_t next_gen = (cur >> 1) + 1;
+        amo_swap_w(&g_rt.ctrl_flags, (next_gen << 1));
+        while (read_shared_flag(&g_rt.phase_ack_count) < g_rt.num_threads - 1) {
+            for (int k = 0; k < 16; ++k) asm volatile("");
+        }
+    }
+    hcc_cache_invalidate_all();
+    apply_persist_regions_to_core(my_id);
+#endif
+}
+
 // ----------------------------------------------------------------------------
 // ULI Trap Handler Trampoline (WS_MODE == 2: Direct Task Stealing)
 // ----------------------------------------------------------------------------
 
-#if defined(__riscv) && (WS_MODE == 2 || WS_MODE == 5 || WS_MODE == 6)
+#if defined(__riscv) && (WS_MODE == 2 || WS_MODE == 5 || WS_MODE == 6 || WS_MODE == 7)
 extern "C" __attribute__((noinline)) void hcc_uli_c_handler() {
     uint64_t req = uli_recv_req();
     if (!(req & 1ULL)) {
@@ -611,7 +716,7 @@ extern "C" __attribute__((noinline)) void hcc_uli_c_handler() {
     int thief_id = static_cast<int>((req >> 8) & 0xFFFFULL);
     int my_id = static_cast<int>(uli_core_id());
 
-    Task *t = g_rt.deques[my_id].steal();
+    Task *t = deque_of(my_id).steal();
     uint64_t resp_payload = 0;
     if (t != nullptr) {
         if (t->parent != nullptr) {
@@ -622,14 +727,14 @@ extern "C" __attribute__((noinline)) void hcc_uli_c_handler() {
         // Hardware-coherent MESI/CHI + vDTS: drain store buffer before ULI ACK
         hw_fence();
 #else
-        // Flush victim's dirty task + user data + mailbox write (whole-L1 or epoch-scoped)
+        // Flush victim's dirty shared task + mailbox write (whole-L1 or epoch-scoped)
         hcc_cache_flush();
 #endif
         resp_payload = 1ULL;
     }
     // If deque is now empty, clear ustatus.UPIE (bit 4 = 0x10) so uret leaves
     // ULI disabled until the core spawns new tasks (zero empty-deque ULI traps).
-    if (g_rt.deques[my_id].empty()) {
+    if (deque_of(my_id).empty()) {
         asm volatile("csrci 0x000, 16" ::: "memory");
     }
     uli_send_resp(static_cast<uint64_t>(thief_id) | (resp_payload << 16));
@@ -690,27 +795,27 @@ inline void spawn(Task *t) {
 #elif WS_MODE == 0
     // Figure 3(a): Hardware-Based Cache Coherence (MESI / CHI)
     int tid = current_tid();
-    g_rt.deques[tid].lock_aq();
-    g_rt.deques[tid].enq(t);
-    g_rt.deques[tid].lock_rl();
+    deque_of(tid).lock_aq();
+    deque_of(tid).enq(t);
+    deque_of(tid).lock_rl();
 #elif WS_MODE == 1
     // Figure 3(b): Heterogeneous Cache Coherence (no DTS)
     int tid = current_tid();
-    g_rt.deques[tid].lock_aq();
+    deque_of(tid).lock_aq();
     hcc_cache_invalidate();
-    g_rt.deques[tid].enq(t);
+    deque_of(tid).enq(t);
     hcc_cache_flush();
-    g_rt.deques[tid].lock_rl();
-#elif WS_MODE == 2 || WS_MODE == 5 || WS_MODE == 6
-    // Direct Task Stealing (Whole-L1 HCC / HW-Coherent MESI+CHI / Sluice Epoch-HCC)
+    deque_of(tid).lock_rl();
+#elif WS_MODE == 2 || WS_MODE == 5 || WS_MODE == 6 || WS_MODE == 7
+    // Direct Task Stealing (Whole-L1 HCC / HW-Coherent MESI+CHI / Sluice v1 & v2)
     int tid = current_tid();
     uli_disable();
-    g_rt.deques[tid].enq(t);
+    deque_of(tid).enq(t);
     uli_enable();
 #elif WS_MODE == 4
     // Lock-Free Chase-Lev Deque (2027 SOTA MESI / CHI baseline)
     int tid = current_tid();
-    g_rt.deques[tid].cl_push(t);
+    deque_of(tid).cl_push(t);
 #endif
 }
 
@@ -723,32 +828,32 @@ inline void try_steal_and_execute(int tid, bool from_worker_loop = false) {
     int n = g_rt.num_threads;
     if (n <= 1) return;
 
-    int vid = g_rt.rngs[tid].next_victim(
+    int vid = rng_of(tid).next_victim(
         tid, n, g_rt.num_chiplets, g_rt.local_steal_pct);
     Task *t = nullptr;
 
 #if WS_MODE == 0
     // Figure 3(a): Hardware-Based Cache Coherence (Locked)
-    g_rt.deques[vid].lock_aq();
-    t = g_rt.deques[vid].steal();
-    g_rt.deques[vid].lock_rl();
+    deque_of(vid).lock_aq();
+    t = deque_of(vid).steal();
+    deque_of(vid).lock_rl();
     if (t) {
         t->execute();
         if (t->parent) amo_add_w(&t->parent->rc, -1);
     }
 #elif WS_MODE == 4
     // Lock-Free Chase-Lev Steal (zero locks, CAS only when non-empty)
-    t = g_rt.deques[vid].cl_steal();
+    t = deque_of(vid).cl_steal();
     if (t) {
-        g_rt.rngs[tid].local_fails = 0;
-        g_rt.rngs[tid].consec_fails = 0;
+        rng_of(tid).local_fails = 0;
+        rng_of(tid).consec_fails = 0;
         t->execute();
         if (t->parent) amo_add_w(&t->parent->rc, -1);
     } else {
-        g_rt.rngs[tid].local_fails++;
-        g_rt.rngs[tid].consec_fails++;
+        rng_of(tid).local_fails++;
+        rng_of(tid).consec_fails++;
         if (g_rt.wews_backoff > 0) {
-            int shift = g_rt.rngs[tid].consec_fails < 6 ? g_rt.rngs[tid].consec_fails : 6;
+            int shift = rng_of(tid).consec_fails < 6 ? rng_of(tid).consec_fails : 6;
             int spin = g_rt.wews_backoff << shift;
             if (spin > 512) spin = 512;
             for (int k = 0; k < spin; ++k) asm volatile("");
@@ -756,22 +861,23 @@ inline void try_steal_and_execute(int tid, bool from_worker_loop = false) {
     }
 #elif WS_MODE == 1
     // Figure 3(b): Heterogeneous Cache Coherence (no DTS)
-    g_rt.deques[vid].lock_aq();
+    deque_of(vid).lock_aq();
     hcc_cache_invalidate();
-    t = g_rt.deques[vid].steal();
+    t = deque_of(vid).steal();
     hcc_cache_flush();
-    g_rt.deques[vid].lock_rl();
+    deque_of(vid).lock_rl();
     if (t) {
         hcc_cache_invalidate();
         t->execute();
         hcc_cache_flush();
         if (t->parent) amo_add_w(&t->parent->rc, -1);
     }
-#elif WS_MODE == 2 || WS_MODE == 5 || WS_MODE == 6
+#elif WS_MODE == 2 || WS_MODE == 5 || WS_MODE == 6 || WS_MODE == 7
     // Virtualized Direct Task Stealing (vDTS):
     //   WS_MODE == 2: Whole-L1 HCC + vDTS (ISCA'20 style)
     //   WS_MODE == 5: Hardware-Coherent MESI/CHI + vDTS (zero flushes)
-    //   WS_MODE == 6: Sluice Epoch-Scoped Selective HCC + vDTS (preserves epoch-0 tables)
+    //   WS_MODE == 6: Sluice v1 Epoch-Scoped HCC + vDTS (preserves Ep0)
+    //   WS_MODE == 7: Sluice v2 Multi-Class Epoch HCC + vDTS (preserves Ep0 + Ep1)
     uli_disable();
     uli_send_req(static_cast<uint64_t>(vid));
     uint64_t resp = 0;
@@ -799,19 +905,19 @@ inline void try_steal_and_execute(int tid, bool from_worker_loop = false) {
     }
 
     if (t) {
-        g_rt.rngs[tid].local_fails = 0;
-        g_rt.rngs[tid].consec_fails = 0;
+        rng_of(tid).local_fails = 0;
+        rng_of(tid).consec_fails = 0;
         t->execute();
 #if WS_MODE != 5
-        // Flush stolen task's dirty mutable writes before decrementing parent's rc
+        // Flush stolen task's dirty shared writes before decrementing parent's rc
         hcc_cache_flush();
 #endif
         if (t->parent) amo_add_w(&t->parent->rc, -1);
     } else {
-        g_rt.rngs[tid].local_fails++;
-        g_rt.rngs[tid].consec_fails++;
+        rng_of(tid).local_fails++;
+        rng_of(tid).consec_fails++;
         if (g_rt.wews_backoff > 0) {
-            int shift = g_rt.rngs[tid].consec_fails < 6 ? g_rt.rngs[tid].consec_fails : 6;
+            int shift = rng_of(tid).consec_fails < 6 ? rng_of(tid).consec_fails : 6;
             int spin = g_rt.wews_backoff << shift;
             if (spin > 512) spin = 512;
             for (int k = 0; k < spin; ++k) asm volatile("");
@@ -829,9 +935,9 @@ inline void wait(Task *p) {
     // Figure 3(a): Hardware-Based Cache Coherence
     int tid = current_tid();
     while (p->rc > 0) {
-        g_rt.deques[tid].lock_aq();
-        Task *t = g_rt.deques[tid].deq();
-        g_rt.deques[tid].lock_rl();
+        deque_of(tid).lock_aq();
+        Task *t = deque_of(tid).deq();
+        deque_of(tid).lock_rl();
 
         if (t) {
             t->execute();
@@ -844,11 +950,11 @@ inline void wait(Task *p) {
     // Figure 3(b): Heterogeneous Cache Coherence (no DTS)
     int tid = current_tid();
     while (amo_or_w(&p->rc, 0) > 0) {
-        g_rt.deques[tid].lock_aq();
+        deque_of(tid).lock_aq();
         hcc_cache_invalidate();
-        Task *t = g_rt.deques[tid].deq();
+        Task *t = deque_of(tid).deq();
         hcc_cache_flush();
-        g_rt.deques[tid].lock_rl();
+        deque_of(tid).lock_rl();
 
         if (t) {
             t->execute();
@@ -859,14 +965,14 @@ inline void wait(Task *p) {
     }
     hcc_cache_flush();
     hcc_cache_invalidate();
-#elif WS_MODE == 2 || WS_MODE == 5 || WS_MODE == 6
+#elif WS_MODE == 2 || WS_MODE == 5 || WS_MODE == 6 || WS_MODE == 7
     // Virtualized Direct Task Stealing Wait (race-free UIE=0 critical section)
     int tid = current_tid();
     int32_t rc = p->rc;
     while (rc > 0) {
         uli_disable();
-        Task *t = g_rt.deques[tid].deq();
-        if (!g_rt.deques[tid].empty()) {
+        Task *t = deque_of(tid).deq();
+        if (!deque_of(tid).empty()) {
             uli_enable();
         }
 
@@ -882,7 +988,7 @@ inline void wait(Task *p) {
                 } else {
                     t->parent->rc -= 1;
                 }
-                if (!g_rt.deques[tid].empty()) {
+                if (!deque_of(tid).empty()) {
                     uli_enable();
                 }
             }
@@ -896,7 +1002,7 @@ inline void wait(Task *p) {
         } else {
             rc = p->rc;
         }
-        if (!g_rt.deques[tid].empty()) {
+        if (!deque_of(tid).empty()) {
             uli_enable();
         }
     }
@@ -906,7 +1012,7 @@ inline void wait(Task *p) {
         hcc_cache_flush();
         hcc_cache_invalidate();
     }
-    if (!g_rt.deques[tid].empty()) {
+    if (!deque_of(tid).empty()) {
         uli_enable();
     }
 #endif
@@ -914,7 +1020,7 @@ inline void wait(Task *p) {
     // Lock-Free Chase-Lev Wait
     int tid = current_tid();
     while (p->rc > 0) {
-        Task *t = g_rt.deques[tid].cl_pop();
+        Task *t = deque_of(tid).cl_pop();
         if (t) {
             t->execute();
             if (t->parent) amo_add_w(&t->parent->rc, -1);
@@ -1002,22 +1108,22 @@ struct alignas(64) DagNode : public Task {
     }
 
     void execute() override {
-#if WS_MODE == 1 || WS_MODE == 2 || WS_MODE == 6
+#if WS_MODE == 1 || WS_MODE == 2 || WS_MODE == 6 || WS_MODE == 7
         if (init_preds > 1 && read_shared_i32(&escaped_edge) != 0) {
             // Full Flush-Before-Invalidate (FBI) under UIE=0 prevents partial-line staleness
             // when a dirty local word shares a 64 B line with a remote predecessor's output.
-#if WS_MODE == 2 || WS_MODE == 6
+#if WS_MODE == 2 || WS_MODE == 6 || WS_MODE == 7
             uli_disable();
 #endif
             hcc_cache_flush();
             hcc_cache_invalidate();
-#if WS_MODE == 2 || WS_MODE == 6
-            if (!g_rt.deques[current_tid()].empty()) uli_enable();
+#if WS_MODE == 2 || WS_MODE == 6 || WS_MODE == 7
+            if (!deque_of(current_tid()).empty()) uli_enable();
 #endif
         }
 #endif
         if (fn) fn(node_id, ctx);
-#if WS_MODE == 1 || WS_MODE == 2 || WS_MODE == 6
+#if WS_MODE == 1 || WS_MODE == 2 || WS_MODE == 6 || WS_MODE == 7
         bool has_fanin_succ = false;
         for (int i = 0; i < num_succs; ++i) {
             if (succs[i] && succs[i]->init_preds > 1) {
@@ -1086,7 +1192,7 @@ inline void run_dag(DagNode *nodes, int num_nodes) {
     parallel_for(0, num_roots, 1, [&](int64_t r) {
         DagNode *root = &nodes[root_idx[r]];
         root->execute();
-#if WS_MODE == 1 || WS_MODE == 2 || WS_MODE == 6
+#if WS_MODE == 1 || WS_MODE == 2 || WS_MODE == 6 || WS_MODE == 7
         if (root->num_succs == 0) hcc_cache_flush();
 #endif
         amo_add_w(&sink.rc, -1);
@@ -1100,23 +1206,23 @@ inline Task *pop_local_task(int tid) {
     (void)tid;
     return nullptr;
 #elif WS_MODE == 0
-    g_rt.deques[tid].lock_aq();
-    Task *t = g_rt.deques[tid].deq();
-    g_rt.deques[tid].lock_rl();
+    deque_of(tid).lock_aq();
+    Task *t = deque_of(tid).deq();
+    deque_of(tid).lock_rl();
     return t;
 #elif WS_MODE == 1
-    g_rt.deques[tid].lock_aq();
+    deque_of(tid).lock_aq();
     hcc_cache_invalidate();
-    Task *t = g_rt.deques[tid].deq();
+    Task *t = deque_of(tid).deq();
     hcc_cache_flush();
-    g_rt.deques[tid].lock_rl();
+    deque_of(tid).lock_rl();
     return t;
 #elif WS_MODE == 4
-    return g_rt.deques[tid].cl_pop();
-#elif WS_MODE == 2 || WS_MODE == 5 || WS_MODE == 6
+    return deque_of(tid).cl_pop();
+#elif WS_MODE == 2 || WS_MODE == 5 || WS_MODE == 6 || WS_MODE == 7
     uli_disable();
-    Task *t = g_rt.deques[tid].deq();
-    if (!g_rt.deques[tid].empty()) {
+    Task *t = deque_of(tid).deq();
+    if (!deque_of(tid).empty()) {
         uli_enable();
     }
     return t;
@@ -1126,7 +1232,7 @@ inline Task *pop_local_task(int tid) {
 inline void finish_local_task_parent(Task *parent, int tid, bool do_flush = true) {
     (void)tid;
     if (!parent) return;
-#if WS_MODE == 2 || WS_MODE == 5 || WS_MODE == 6
+#if WS_MODE == 2 || WS_MODE == 5 || WS_MODE == 6 || WS_MODE == 7
     uli_disable();
     if (parent->has_stolen_child) {
 #if WS_MODE != 5
@@ -1138,7 +1244,7 @@ inline void finish_local_task_parent(Task *parent, int tid, bool do_flush = true
     } else {
         parent->rc -= 1;
     }
-    if (!g_rt.deques[tid].empty()) {
+    if (!deque_of(tid).empty()) {
         uli_enable();
     }
 #elif WS_MODE == 1
@@ -1158,13 +1264,13 @@ inline void *worker_main(void *arg) {
     int tid = *reinterpret_cast<int *>(arg);
     tls_tid = tid;
     int my_id = current_tid();
-    g_rt.rngs[my_id].state = (0x9E3779B9u ^ (g_rt.rng_seed * 0x85EBCA6Bu)) ^ static_cast<uint32_t>((my_id + 1) * 2654435761u);
+    g_rt.priv[my_id] = alloc_private_worker_arena(my_id);
 
-#if defined(__riscv) && (WS_MODE == 2 || WS_MODE == 5 || WS_MODE == 6)
+#if defined(__riscv) && (WS_MODE == 2 || WS_MODE == 5 || WS_MODE == 6 || WS_MODE == 7)
     uli_set_handler(hcc_uli_trap_entry);
     uli_disable(); // Deque starts empty; spawn() enables ULI
 #endif
-    apply_persist_regions_to_core();
+    apply_persist_regions_to_core(my_id);
 
     // Flush thread init state & wait for ROI start barrier
     hcc_cache_flush_all();
@@ -1177,25 +1283,40 @@ inline void *worker_main(void *arg) {
     }
     hcc_cache_invalidate_all();
 
-    // Work-stealing scheduling loop until main sets done_flag.
+    int32_t local_phase_gen = 0;
+
+    // Work-stealing scheduling loop until main sets done bit in ctrl_flags.
     // Always drain locally spawned continuations (e.g., ready DagNode successors)
     // before attempting remote steals. On software-coherent modes, amortize the
-    // L2-bypass done_flag poll to once every 32 failed steals to avoid idle AMO storms.
+    // L2-bypass ctrl_flags poll to once every 32 failed steals to avoid idle AMO storms.
     while (true) {
         Task *local_t = pop_local_task(my_id);
         if (local_t) {
             local_t->execute();
             finish_local_task_parent(local_t->parent, my_id, local_t->needs_parent_flush());
         } else {
-            int fails = g_rt.rngs[my_id].consec_fails;
+            int fails = rng_of(my_id).consec_fails;
             if ((fails & 31) == 0) {
-                if (read_shared_flag(&g_rt.done_flag) != 0) break;
+                int32_t cf = read_shared_flag(&g_rt.ctrl_flags);
+                if (cf & 1) break;
+#if WS_MODE == 7
+                int32_t want_gen = (cf >> 1);
+                if (want_gen != local_phase_gen) {
+                    local_phase_gen = want_gen;
+                    hcc_cache_flush_all();
+                    hcc_cache_invalidate_all();
+                    apply_persist_regions_to_core(my_id);
+                    amo_add_w(&g_rt.phase_ack_count, 1);
+                }
+#else
+                (void)local_phase_gen;
+#endif
             }
             try_steal_and_execute(my_id, true);
         }
     }
 
-#if defined(__riscv) && (WS_MODE == 2 || WS_MODE == 5 || WS_MODE == 6)
+#if defined(__riscv) && (WS_MODE == 2 || WS_MODE == 5 || WS_MODE == 6 || WS_MODE == 7)
     uli_disable();
 #endif
     hcc_cache_flush_all();
@@ -1218,24 +1339,21 @@ inline void run_with_runtime(int num_threads, RoiFn &&roi_fn) {
     g_rt.num_threads = num_threads;
     g_rt.start_barrier_count = 0;
     g_rt.start_go = 0;
-    g_rt.done_flag = 0;
+    g_rt.ctrl_flags = 0;
+    g_rt.phase_ack_count = 0;
     g_rt.end_barrier_count = 0;
     for (int i = 0; i < num_threads; ++i) {
-        g_rt.deques[i].lock_word = 0;
-        g_rt.deques[i].head = 0;
-        g_rt.deques[i].tail = 0;
         g_rt.mailboxes[i].task = nullptr;
-        g_rt.rngs[i].state = 0x9E3779B9u ^ static_cast<uint32_t>((i + 1) * 2654435761u);
-        g_rt.rngs[i].local_fails = 0;
-        g_rt.rngs[i].consec_fails = 0;
+        g_rt.priv[i] = nullptr;
     }
 
     tls_tid = 0;
-#if defined(__riscv) && (WS_MODE == 2 || WS_MODE == 5 || WS_MODE == 6)
+    g_rt.priv[0] = alloc_private_worker_arena(0);
+#if defined(__riscv) && (WS_MODE == 2 || WS_MODE == 5 || WS_MODE == 6 || WS_MODE == 7)
     uli_set_handler(hcc_uli_trap_entry);
     uli_disable(); // Deque starts empty; spawn() enables ULI
 #endif
-    apply_persist_regions_to_core();
+    apply_persist_regions_to_core(0);
 
     // Spawn worker threads BEFORE ROI so thread creation is excluded from ROI stats
     for (int i = 1; i < num_threads; ++i) {
@@ -1262,7 +1380,7 @@ inline void run_with_runtime(int num_threads, RoiFn &&roi_fn) {
 
     roi_fn();
 
-    amo_swap_w(&g_rt.done_flag, 1);
+    amo_or_w(&g_rt.ctrl_flags, 1);
     while (read_shared_flag(&g_rt.end_barrier_count) < num_threads - 1) {
         for (int k = 0; k < 32; ++k) asm volatile("");
     }
@@ -1270,7 +1388,7 @@ inline void run_with_runtime(int num_threads, RoiFn &&roi_fn) {
     m5_dump_stats();
     // ---- END ROI ----
 
-#if defined(__riscv) && (WS_MODE == 2 || WS_MODE == 5 || WS_MODE == 6)
+#if defined(__riscv) && (WS_MODE == 2 || WS_MODE == 5 || WS_MODE == 6 || WS_MODE == 7)
     uli_disable();
 #endif
     // Workers remain parked until main() exits via exit_group(0).
