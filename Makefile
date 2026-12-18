@@ -33,7 +33,8 @@ BINS := \
 	$(BUILD_DIR)/ai_hw_vdts \
 	$(BUILD_DIR)/ai_hcc \
 	$(BUILD_DIR)/ai_dts_zacas \
-	$(BUILD_DIR)/ai_edts_zacas
+	$(BUILD_DIR)/ai_edts_zacas \
+	$(BUILD_DIR)/ai_sluice2_zacas
 
 .PHONY: all clean
 
@@ -104,6 +105,9 @@ $(BUILD_DIR)/ai_dts_zacas: benchmarks/ai_agentic_benchmarks.cpp runtime/ws_runti
 
 $(BUILD_DIR)/ai_edts_zacas: benchmarks/ai_agentic_benchmarks.cpp runtime/ws_runtime.hpp | $(BUILD_DIR)
 	$(RISCV_CXX) $(CXXFLAGS) -DWS_MODE=6 -DUSE_ZACAS=1 $< -o $@
+
+$(BUILD_DIR)/ai_sluice2_zacas: benchmarks/ai_agentic_benchmarks.cpp runtime/ws_runtime.hpp | $(BUILD_DIR)
+	$(RISCV_CXX) $(CXXFLAGS) -DWS_MODE=7 -DUSE_ZACAS=1 $< -o $@
 
 clean:
 	rm -rf $(BUILD_DIR)

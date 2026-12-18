@@ -60,10 +60,10 @@ static inline uint64_t fnv1a_step(uint64_t h, uint64_t v) {
 // ============================================================================
 // Provenance: DeepSeek-V3 EP routing skew + KTransformers CPU-offloaded experts
 struct MoeBenchmark {
-    static constexpr int NUM_EXPERTS = 64;
+    static constexpr int NUM_EXPERTS = 256;
     static constexpr int D_MODEL = 32;
     static constexpr int D_HID = 32;
-    // Persistent Epoch-0: 64 experts x 32 x 32 INT8 weights = 64 KB
+    // Persistent Epoch-0 (Pool 0 HBM4E): 256 experts x 32 x 32 INT8 weights = 256 KB
     alignas(64) int8_t weights[NUM_EXPERTS * D_MODEL * D_HID];
     alignas(64) int8_t router_w[NUM_EXPERTS * D_MODEL];
 
@@ -88,14 +88,14 @@ struct MoeBenchmark {
             token_x[i] = static_cast<int8_t>((det_hash32(static_cast<uint32_t>(i + 99)) & 15u) - 8);
         }
 
-        // Pre-route with strong Zipfian skew (top 4 hot experts receive ~55% of tokens)
+        // Pre-route with strong Zipfian skew (top 8 hot experts receive ~55% of tokens)
         std::vector<std::vector<int32_t>> buckets(NUM_EXPERTS);
         for (int t = 0; t < num_tokens; ++t) {
             uint32_t h1 = det_hash32(static_cast<uint32_t>(t * 13 + 1));
             uint32_t h2 = det_hash32(static_cast<uint32_t>(t * 29 + 5));
-            int e1 = ((h1 % 100u) < 55u) ? static_cast<int>(h1 % 4u)
-                                         : static_cast<int>(4u + (h1 % (NUM_EXPERTS - 4u)));
-            int e2 = ((h2 % 100u) < 35u) ? static_cast<int>(h2 % 8u)
+            int e1 = ((h1 % 100u) < 55u) ? static_cast<int>(h1 % 8u)
+                                         : static_cast<int>(8u + (h1 % (NUM_EXPERTS - 8u)));
+            int e2 = ((h2 % 100u) < 35u) ? static_cast<int>(h2 % 16u)
                                          : static_cast<int>(h2 % NUM_EXPERTS);
             if (e2 == e1) e2 = (e1 + 1) % NUM_EXPERTS;
             buckets[e1].push_back(t * 2);
@@ -118,6 +118,8 @@ struct MoeBenchmark {
         register_persist_region(0, weights, sizeof(weights));
         register_persist_region(1, router_w, sizeof(router_w));
         register_persist_region(2, token_x.data(), token_x.size());
+        register_persist_region(3, bucket_tok.data(), bucket_tok.size() * sizeof(int32_t));
+        register_persist_region(4, bucket_off.data(), bucket_off.size() * sizeof(int32_t));
     }
 
     void exec_expert_chunk(int e, int lo, int hi) {
@@ -172,7 +174,7 @@ struct MoeBenchmark {
 struct SparseAttnBenchmark {
     static constexpr int HEAD_DIM = 32;
     static constexpr int BLOCK_TOKS = 4;
-    static constexpr int NUM_KV_BLOCKS = 256; // 256 * 4 * 32 * 2B = 64 KB persistent KV pool
+    static constexpr int NUM_KV_BLOCKS = 1024; // 1024 * 4 * 32 * 2B = 256 KB persistent HBM4E KV pool
 
     alignas(64) int8_t kv_keys[NUM_KV_BLOCKS * BLOCK_TOKS * HEAD_DIM];
     alignas(64) int8_t kv_vals[NUM_KV_BLOCKS * BLOCK_TOKS * HEAD_DIM];
@@ -225,6 +227,7 @@ struct SparseAttnBenchmark {
         register_persist_region(1, kv_vals, sizeof(kv_vals));
         register_persist_region(2, centroids, sizeof(centroids));
         register_persist_region(3, page_table.data(), page_table.size() * sizeof(int32_t));
+        register_persist_region(4, queries.data(), queries.size());
     }
 
     void run_roi() {
@@ -290,9 +293,9 @@ struct SparseAttnBenchmark {
 struct SpecTreeBenchmark {
     static constexpr int VOCAB_SLICE = 64;
     static constexpr int HID = 32;
-    // Persistent Epoch-0: shared lm_head projection slice + prefix KV summary (48 KB)
-    alignas(64) int8_t lm_head[VOCAB_SLICE * HID * 8];
-    alignas(64) int8_t prefix_kv[1024 * 32];
+    // Persistent Epoch-0 (Pool 0 HBM4E): shared lm_head projection + prefix KV summary (128 KB)
+    alignas(64) int8_t lm_head[VOCAB_SLICE * HID * 16];
+    alignas(64) int8_t prefix_kv[3072 * 32];
 
     int num_reqs = 96;
     std::vector<DagNode> nodes;
@@ -312,10 +315,10 @@ struct SpecTreeBenchmark {
         // True producer-consumer DAG edge: read parent's committed verification score
         int32_t parent_score = (par >= 0) ? self->node_score[par] : 0;
         // Read prefix KV + lm_head slice to score speculative draft token
-        const int8_t *kv = &self->prefix_kv[((req * 7 + depth * 3 + (parent_score & 3)) & 1023) * 32];
+        const int8_t *kv = &self->prefix_kv[((req * 7 + depth * 3 + (parent_score & 3)) % 3072) * 32];
         int32_t best = -1000000;
         int32_t best_id = 0;
-        int slice_base = (tok & 7) * VOCAB_SLICE * HID;
+        int slice_base = (tok & 15) * VOCAB_SLICE * HID;
         int reps = (depth >= 3) ? 4 : 2; // deeper branches check more context
         for (int r = 0; r < reps; ++r) {
             for (int v = 0; v < VOCAB_SLICE; ++v) {
@@ -398,6 +401,10 @@ struct SpecTreeBenchmark {
         clear_persist_regions();
         register_persist_region(0, lm_head, sizeof(lm_head));
         register_persist_region(1, prefix_kv, sizeof(prefix_kv));
+        register_persist_region(2, node_req.data(), node_req.size() * sizeof(int32_t));
+        register_persist_region(3, node_depth.data(), node_depth.size() * sizeof(int32_t));
+        register_persist_region(4, node_tok.data(), node_tok.size() * sizeof(int32_t));
+        register_persist_region(5, node_parent.data(), node_parent.size() * sizeof(int32_t));
     }
 
     void run_roi() {
@@ -417,13 +424,13 @@ struct SpecTreeBenchmark {
 // Signature Bimodal Benchmark: 32 KB hot persistent compiled grammar FSM table
 // (stays L1D-resident under Sluice Epoch-0; thrashed under whole-L1 flush!)
 struct XGrammarBenchmark {
-    static constexpr int NUM_STATES = 256;
+    static constexpr int NUM_STATES = 512;
     static constexpr int VOCAB_WORDS = 16; // 512 vocab classes per state
-    // Persistent Epoch-0:
-    //   fsm_mask[256][16] * 4B = 16 KB (vocab allow-bitmasks per grammar state)
-    //   fsm_next[256][16] * 2B =  8 KB (next state transitions)
-    //   fsm_push[256][16] * 2B =  8 KB (PDA stack push/pop rule codes)
-    // Total hot persistent grammar FSM = 32 KB!
+    // Persistent Epoch-0 (Pool 0):
+    //   fsm_mask[512][16] * 4B = 32 KB
+    //   fsm_next[512][16] * 2B = 16 KB
+    //   fsm_push[512][16] * 2B = 16 KB
+    // Total hot persistent grammar FSM = 64 KB!
     alignas(64) uint32_t fsm_mask[NUM_STATES * VOCAB_WORDS];
     alignas(64) uint16_t fsm_next[NUM_STATES * VOCAB_WORDS];
     alignas(64) uint16_t fsm_push[NUM_STATES * VOCAB_WORDS];
@@ -461,13 +468,16 @@ struct XGrammarBenchmark {
         register_persist_region(1, fsm_next, sizeof(fsm_next));
         register_persist_region(2, fsm_push, sizeof(fsm_push));
         register_persist_region(3, req_steps.data(), req_steps.size() * sizeof(int32_t));
+        register_persist_region(4, req_init_state.data(), req_init_state.size() * sizeof(int32_t));
     }
 
     void run_roi() {
         parallel_for(0, num_reqs, grain, [&](int64_t r) {
-            uint16_t pda_stack[32];
+            // Non-escaping PDA stack & accumulator in Core-Private Epoch-1 scratchpad
+            uint32_t *scr = worker_scratch();
+            uint16_t *pda_stack = reinterpret_cast<uint16_t *>(scr);
+            uint32_t *acc_mask = scr + 16;
             int sp = 0;
-            uint32_t acc_mask[VOCAB_WORDS];
             for (int w = 0; w < VOCAB_WORDS; ++w) acc_mask[w] = 0;
 
             int st = req_init_state[r];
@@ -508,8 +518,8 @@ struct XGrammarBenchmark {
 // Provenance: Pie programmable serving Wasm inferlets (isolated per-request
 // linear-memory sandboxes executing policy/parser/logit-bias bytecode)
 struct WasmInferletBenchmark {
-    static constexpr int ROM_INSNS = 4096;  // 16 KB shared bytecode ROM
-    static constexpr int LUT_WORDS = 4096;  // 16 KB shared policy/tokenizer LUT
+    static constexpr int ROM_INSNS = 8192;  // 32 KB shared bytecode ROM
+    static constexpr int LUT_WORDS = 8192;  // 32 KB shared policy/tokenizer LUT
     static constexpr int SANDBOX_WORDS = 64; // 256 B bounded per-request linear memory
 
     alignas(64) uint32_t prog_rom[ROM_INSNS];
@@ -550,7 +560,8 @@ struct WasmInferletBenchmark {
 
     void run_roi() {
         parallel_for(0, num_inferlets, grain, [&](int64_t id) {
-            uint32_t lin_mem[SANDBOX_WORDS];
+            // Bounded non-escaping Wasm linear memory lives in Core-Private Epoch-1 scratch
+            uint32_t *lin_mem = worker_scratch();
             uint32_t seed = static_cast<uint32_t>(id * 2654435761u + 1u);
             for (int k = 0; k < SANDBOX_WORDS; ++k) {
                 lin_mem[k] = seed ^ static_cast<uint32_t>(k * 131);
@@ -597,9 +608,9 @@ struct WasmInferletBenchmark {
 //   Stage 0 (Decode) -> Fan-out Stage 1a (Safety/Aho-Corasick) & 1b (Auth/Policy)
 //                    -> Fan-in Stage 2 (Route & Re-encode)
 struct RpcRouterDagBenchmark {
-    static constexpr int AC_STATES = 512;
-    static constexpr int AC_ALPHA = 16;   // 512 * 16 * 2B = 16 KB Aho-Corasick DFA
-    static constexpr int ROUTE_ENT = 4096; // 16 KB capability routing table
+    static constexpr int AC_STATES = 1024;
+    static constexpr int AC_ALPHA = 16;    // 1024 * 16 * 2B = 32 KB Aho-Corasick DFA
+    static constexpr int ROUTE_ENT = 8192; // 32 KB capability routing table
     static constexpr int PAYLOAD_LEN = 32;
 
     alignas(64) uint16_t ac_dfa[AC_STATES * AC_ALPHA];
@@ -608,7 +619,7 @@ struct RpcRouterDagBenchmark {
     int num_rpcs = 256;
     std::vector<uint8_t> raw_payloads; // num_rpcs * PAYLOAD_LEN
     std::vector<uint32_t> stage_buf;   // num_rpcs * 4 (word-aligned intermediate slots)
-    std::vector<uint32_t> final_out;   // num_rpcs * 2
+    std::vector<uint32_t> final_out;   // num_rpcs * 16 (64 B C2C/HBM4E accelerator descriptor per RPC!)
     std::vector<DagNode> nodes;        // num_rpcs * 4 DAG nodes
 
     static void exec_stage(int32_t nid, void *arg) {
@@ -651,11 +662,15 @@ struct RpcRouterDagBenchmark {
             }
             sb[2] = cap;
         } else {
-            // Stage 2 (Fan-in): Route lookup + re-encode response digest
+            // Stage 2 (Fan-in): Route lookup + emit full 64 B C2C/HBM4E accelerator ring descriptor
             uint32_t combined = sb[0] ^ sb[1] ^ sb[2];
             uint32_t dest = self->route_tbl[combined & (ROUTE_ENT - 1)];
-            self->final_out[rpc * 2] = combined;
-            self->final_out[rpc * 2 + 1] = dest ^ (combined >> 5);
+            uint32_t *desc = &self->final_out[static_cast<size_t>(rpc) * 16];
+            uint32_t acc = combined ^ dest;
+            for (int w = 0; w < 16; ++w) {
+                acc = (acc * 1664525u + 1013904223u) ^ static_cast<uint32_t>(w * 37);
+                desc[w] = acc;
+            }
         }
     }
 
@@ -672,7 +687,7 @@ struct RpcRouterDagBenchmark {
             raw_payloads[i] = static_cast<uint8_t>(det_hash32(static_cast<uint32_t>(i + 41)) & 255u);
         }
         stage_buf.assign(static_cast<size_t>(num_rpcs) * 4, 0);
-        final_out.assign(static_cast<size_t>(num_rpcs) * 2, 0);
+        final_out.assign(static_cast<size_t>(num_rpcs) * 16, 0);
 
         nodes.resize(static_cast<size_t>(num_rpcs) * 4);
         for (int r = 0; r < num_rpcs; ++r) {
@@ -724,10 +739,10 @@ struct RpcRouterDagBenchmark {
 // ============================================================================
 // Provenance: Filtered HNSW / DiskANN agentic episodic memory retrieval
 struct HnswRagBenchmark {
-    static constexpr int NUM_VECS = 1024;
-    static constexpr int DIM = 32;     // 1024 * 32B = 32 KB INT8 embeddings
-    static constexpr int DEG = 12;     // 1024 * 12 * 2B = 24 KB CSR neighbor graph
-    // Persistent Epoch-0: embeddings + CSR + metadata tags (~60 KB total)
+    static constexpr int NUM_VECS = 2048;
+    static constexpr int DIM = 32;     // 2048 * 32B = 64 KB INT8 embeddings
+    static constexpr int DEG = 16;     // 2048 * 16 * 2B = 64 KB CSR neighbor graph
+    // Persistent Epoch-0 (Pool 0 HBM4E): embeddings + CSR + metadata tags (~136 KB total)
     alignas(64) int8_t vecs[NUM_VECS * DIM];
     alignas(64) uint16_t nbrs[NUM_VECS * DEG];
     alignas(64) uint32_t meta_tags[NUM_VECS];
@@ -774,6 +789,8 @@ struct HnswRagBenchmark {
         register_persist_region(1, nbrs, sizeof(nbrs));
         register_persist_region(2, meta_tags, sizeof(meta_tags));
         register_persist_region(3, queries.data(), queries.size());
+        register_persist_region(4, filter_mask.data(), filter_mask.size() * sizeof(uint32_t));
+        register_persist_region(5, query_hops.data(), query_hops.size() * sizeof(int32_t));
     }
 
     int32_t l2_dist(const int8_t *q, int vid) const {
@@ -791,7 +808,8 @@ struct HnswRagBenchmark {
             const int8_t *qv = &queries[q * DIM];
             uint32_t fmask = filter_mask[q];
             int hops = query_hops[q];
-            uint64_t visited[NUM_VECS / 64];
+            // Non-escaping visited bitmap in Core-Private Epoch-1 scratchpad
+            uint64_t *visited = reinterpret_cast<uint64_t *>(worker_scratch());
             for (int i = 0; i < NUM_VECS / 64; ++i) visited[i] = 0;
 
             int cur = static_cast<int>(q & 127);
@@ -842,15 +860,15 @@ struct HnswRagBenchmark {
 // Provenance: LEANN (MLSys 2026 Best Paper) — pruned graph nodes recompute
 // embeddings on the fly using shared quantized projection weights!
 struct LeannRecompBenchmark {
-    static constexpr int NUM_NODES = 1024;
+    static constexpr int NUM_NODES = 2048;
     static constexpr int DEG = 8;
     static constexpr int CODE_DIM = 16;
     static constexpr int EMB_DIM = 32;
-    // Persistent Epoch-0:
-    //   proj_w1[32 x 16] + proj_w2[32 x 32] (16 banks = 24 KB hot MLP weights)
-    //   node_codes[1024 x 16] = 16 KB compact codes + graph_adj = 16 KB
-    alignas(64) int8_t proj_w1[16 * EMB_DIM * CODE_DIM];
-    alignas(64) int8_t proj_w2[16 * EMB_DIM * EMB_DIM];
+    // Persistent Epoch-0 (Pool 0 HBM4E):
+    //   proj_w1 + proj_w2 (32 banks = 48 KB hot MLP weights)
+    //   node_codes[2048 x 16] = 32 KB + graph_adj = 32 KB + is_pruned = 2 KB (~114 KB total)
+    alignas(64) int8_t proj_w1[32 * EMB_DIM * CODE_DIM];
+    alignas(64) int8_t proj_w2[32 * EMB_DIM * EMB_DIM];
     alignas(64) int8_t node_codes[NUM_NODES * CODE_DIM];
     alignas(64) uint16_t graph_adj[NUM_NODES * DEG];
     alignas(64) uint8_t is_pruned[NUM_NODES];
@@ -885,6 +903,8 @@ struct LeannRecompBenchmark {
         register_persist_region(1, proj_w2, sizeof(proj_w2));
         register_persist_region(2, node_codes, sizeof(node_codes));
         register_persist_region(3, graph_adj, sizeof(graph_adj));
+        register_persist_region(4, is_pruned, sizeof(is_pruned));
+        register_persist_region(5, queries.data(), queries.size());
     }
 
     int32_t score_neighbor(const int8_t *q, int nb) const {
@@ -896,10 +916,10 @@ struct LeannRecompBenchmark {
             return s;
         }
         // Bursty compute path: on-the-fly 2-layer INT8 micro-MLP embedding recomputation
-        int bank = nb & 15;
+        int bank = nb & 31;
         const int8_t *w1 = &proj_w1[bank * EMB_DIM * CODE_DIM];
         const int8_t *w2 = &proj_w2[bank * EMB_DIM * EMB_DIM];
-        int32_t h1[EMB_DIM];
+        int32_t *h1 = reinterpret_cast<int32_t *>(worker_scratch());
         for (int i = 0; i < EMB_DIM; ++i) {
             int32_t acc = 0;
             const int8_t *row = w1 + i * CODE_DIM;
@@ -956,12 +976,12 @@ struct LeannRecompBenchmark {
 // Provenance: HedraRAG (SOSP'25) / LEGO-GraphRAG — degree-skewed CSR base graph
 // (persistent Epoch-0) + mutable epoch-versioned delta-log mutations!
 struct GraphRagMutBenchmark {
-    static constexpr int NUM_ENT = 2048;
-    // Persistent Epoch-0: power-law CSR base entity-relation graph (~80 KB)
+    static constexpr int NUM_ENT = 4096;
+    // Persistent Epoch-0 (Pool 0 HBM4E): power-law CSR base entity-relation graph (~160 KB)
     std::vector<int32_t> csr_off;
     std::vector<int32_t> csr_dst;
 
-    // Mutable concurrent delta-log (per-entity atomic version & appended edge slot)
+    // Mutable concurrent delta-log (mutated in Phase 1, dynamically promoted to Epoch-0 in Phase 2!)
     std::vector<int32_t> delta_ver;
     std::vector<int32_t> delta_edge;
 
@@ -1023,8 +1043,15 @@ struct GraphRagMutBenchmark {
             amo_or_w(&delta_edge[u], new_dst);
         });
 
+        // Sluice v2 Dynamic Multi-Phase Epoch Promotion:
+        // Promote committed delta_ver & delta_edge (32 KB) into Epoch-0 RO slots 4-5
+        // via synchronous table-rebuild barrier before Phase-2 read-only walks!
+        register_persist_region(4, delta_ver.data(), delta_ver.size() * sizeof(int32_t));
+        register_persist_region(5, delta_edge.data(), delta_edge.size() * sizeof(int32_t));
+        hcc_phase_sync();
+
         // Phase 2: Multi-hop Personalized PageRank / entity-relation subgraph walks
-        // reading immutable CSR base (Epoch-0!) + updated delta-log snapshot
+        // reading immutable CSR base + promoted delta-log snapshot (both Epoch-0!)
         parallel_for(0, num_ops, grain, [&](int64_t i) {
             int root = op_seed[i];
             int32_t score = 0;
