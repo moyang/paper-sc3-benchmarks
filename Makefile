@@ -26,7 +26,14 @@ BINS := \
 	$(BUILD_DIR)/ligra_chlev_zacas \
 	$(BUILD_DIR)/ligra_hcc \
 	$(BUILD_DIR)/ligra_dts \
-	$(BUILD_DIR)/ligra_dts_zacas
+	$(BUILD_DIR)/ligra_dts_zacas \
+	$(BUILD_DIR)/ai_serial \
+	$(BUILD_DIR)/ai_mesi \
+	$(BUILD_DIR)/ai_chlev_zacas \
+	$(BUILD_DIR)/ai_hw_vdts \
+	$(BUILD_DIR)/ai_hcc \
+	$(BUILD_DIR)/ai_dts_zacas \
+	$(BUILD_DIR)/ai_edts_zacas
 
 .PHONY: all clean
 
@@ -76,6 +83,27 @@ $(BUILD_DIR)/ligra_dts: benchmarks/ligra_benchmarks.cpp runtime/ws_runtime.hpp |
 
 $(BUILD_DIR)/ligra_dts_zacas: benchmarks/ligra_benchmarks.cpp runtime/ws_runtime.hpp | $(BUILD_DIR)
 	$(RISCV_CXX) $(CXXFLAGS) -DWS_MODE=2 -DUSE_ZACAS=1 $< -o $@
+
+$(BUILD_DIR)/ai_serial: benchmarks/ai_agentic_benchmarks.cpp runtime/ws_runtime.hpp | $(BUILD_DIR)
+	$(RISCV_CXX) $(CXXFLAGS) -DWS_MODE=3 $< -o $@
+
+$(BUILD_DIR)/ai_mesi: benchmarks/ai_agentic_benchmarks.cpp runtime/ws_runtime.hpp | $(BUILD_DIR)
+	$(RISCV_CXX) $(CXXFLAGS) -DWS_MODE=0 $< -o $@
+
+$(BUILD_DIR)/ai_chlev_zacas: benchmarks/ai_agentic_benchmarks.cpp runtime/ws_runtime.hpp | $(BUILD_DIR)
+	$(RISCV_CXX) $(CXXFLAGS) -DWS_MODE=4 -DUSE_ZACAS=1 $< -o $@
+
+$(BUILD_DIR)/ai_hw_vdts: benchmarks/ai_agentic_benchmarks.cpp runtime/ws_runtime.hpp | $(BUILD_DIR)
+	$(RISCV_CXX) $(CXXFLAGS) -DWS_MODE=5 -DUSE_ZACAS=1 $< -o $@
+
+$(BUILD_DIR)/ai_hcc: benchmarks/ai_agentic_benchmarks.cpp runtime/ws_runtime.hpp | $(BUILD_DIR)
+	$(RISCV_CXX) $(CXXFLAGS) -DWS_MODE=1 -DUSE_ZACAS=1 $< -o $@
+
+$(BUILD_DIR)/ai_dts_zacas: benchmarks/ai_agentic_benchmarks.cpp runtime/ws_runtime.hpp | $(BUILD_DIR)
+	$(RISCV_CXX) $(CXXFLAGS) -DWS_MODE=2 -DUSE_ZACAS=1 $< -o $@
+
+$(BUILD_DIR)/ai_edts_zacas: benchmarks/ai_agentic_benchmarks.cpp runtime/ws_runtime.hpp | $(BUILD_DIR)
+	$(RISCV_CXX) $(CXXFLAGS) -DWS_MODE=6 -DUSE_ZACAS=1 $< -o $@
 
 clean:
 	rm -rf $(BUILD_DIR)
