@@ -38,3 +38,20 @@ On multi-chiplet UCIe packages (e.g., 4 chiplets with 20-cycle die-to-die bridge
 
 - **Static Chiplet-Local (`-c 4 -p 85`)**: Positive values `p ∈ [0, 100]` probe intra-chiplet peers with probability `p%` and remote chiplets with `(100 - p)%`, slashing cross-chiplet steal crossings by >4×.
 - **Adaptive Backoff Chiplet Stealing (`-c 4 -p -K`, e.g., `-c 4 -p -2`)**: Negative values `-K` probe intra-chiplet peers first for high locality; after `K` consecutive local steal failures (`local_fails >= K`, indicating an empty local chiplet such as during single-root ramp-up), the worker immediately probes a remote chiplet and resets `local_fails = 0` on remote probe or successful steal.
+
+### `WS_MODE=5` — Hardware-Coherent `vDTS` (`*_hw_vdts` for `MESI+vDTS` and `CHI+vDTS`)
+Decouples interrupt-driven private-deque stealing (`vDTS`) from software cache coherence (`HCC`). Uses plain-load polling (`*ptr`) for shared flags/counters, compiles all HCC flushes/invalidates to no-ops, and inserts `hw_fence()` before `uli_send_resp()` on the victim plus a mailbox-visibility spin on the thief so hardware-coherent MESI/CHI stores drain cleanly before task handoff.
+
+### `WS_MODE=6` — `Sluice` Epoch-Scoped Selective HCC + `vDTS` (`*_edts_zacas`)
+Extends `WS_MODE=2` with hardware-assisted **Epoch-Scoped Selective Coherence**:
+- Before ROI, each worker programs up to 4 hardware persistent read-only VA ranges via `CSR 0x806/0x807` (`hcc_rbase` / `hcc_rlimit`) and sets `CSR 0x805` (`hcc_epoch`, active epoch `1`, mask `0xFFFE`).
+- On steal and join boundaries, `hcc.inval.epoch` (`0x0121200f`) and `hcc.flush.epoch` (`0x0131200f`) invalidate/flush **only** mutable task/DAG epochs (`1..15`), preserving all Epoch-0 persistent AI serving tables (XGrammar FSMs, MoE weights, HNSW graphs, KV prefix blocks) hot in 16–32 KB Tiny L1Ds.
+- Idle workers amortize `done_flag` L2-AMO checks (once per 32 consecutive NACKs) and omit redundant pre-invalidation flushes when entering from `worker_main()`.
+
+## 4. Producer-Consumer AI Task DAGs (`DagNode` & `run_dag`) and WEWS Backoff (`-b`)
+
+- **`DagNode` / `run_dag()`**: Supports arbitrary producer-consumer task DAGs (e.g., `spectree`, `rpcdag`). Initial roots are distributed via a balanced $O(\log P)$ binary tree (`parallel_for`). Single-predecessor edges (`init_preds == 1`) execute on a zero-atomic, zero-flush local continuation fast path (flushing lazily on demand only if stolen); multi-predecessor fan-in joins (`init_preds > 1`) set `escaped_edge = 1` and hand off via remote atomic decrement.
+- **WEWS-Style Exponential Backoff (`-b <base_cycles>`, e.g., `-b 1, 2, 4, 8`)**: Tracks consecutive failed steals (`consec_fails`) and backs off locally for `min(512, base << min(consec_fails, 6))` iterations with zero NoC/ULI probes, resetting to 0 on steal success.
+- **Inward 64 B PMP Rounding (`hcc_program_persist_slot`)**: Rounds `base` upward and `limit` downward to 64 B cache-line boundaries (disabling a slot if empty), guaranteeing partial boundary lines adjacent to mutable heap words are never stamped Epoch 0.
+- **Escaped-Edge `DagNode` Continuations**: Interior single-producer `DagNode`s override `needs_parent_flush() -> false` to keep outputs warm in L1D on local continuations (flushing lazily on remote steal or at leaf completion); multi-producer fan-in joins (`init_preds > 1 && escaped_edge != 0`) execute full Flush-Before-Invalidate (`hcc_cache_flush(); hcc_cache_invalidate();`) under `UIE=0`.
+- **Multi-Seed Variance Trials (`-s <seed>`)**: Salts each worker's per-thread xorshift32 steal PRNG for reproducible multi-seed statistical evaluation.
